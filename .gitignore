@@ -1,0 +1,42 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+env/
+
+# PyInstaller
+build/
+dist/
+*.spec.bak
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+*.icloud
+
+# Logs (keep multimac.log but not live/temp logs)
+/tmp/multimac_*.log
+
+# macOS installer apps (never commit Apple proprietary content)
+*.app/
+*.dmg
+*.pkg
+*.iso
+*.sparseimage
+
+# Temp staging
+MultiMac_Stage_*/
+MultiMac_ISO_Stage_*/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+
+# Credentials / secrets
+*.env
+.env
+secrets.py
