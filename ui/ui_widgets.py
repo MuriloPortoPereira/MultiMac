@@ -25,6 +25,9 @@ def load_icon(version_name):
     rel_path = f"assets/icons/{name}.png"
     path = resource_path(rel_path)
 
+    if not os.path.exists(path) and name in ("goldengate", "macos27"):
+        path = resource_path("assets/icons/tahoe.png")
+
     if os.path.exists(path):
         try:
             return wx.Bitmap(path, wx.BITMAP_TYPE_PNG)
@@ -177,8 +180,11 @@ class VersionTile(wx.Panel):
         ))
         gc.FillPath(path)
 
-        # Border
-        gc.SetPen(wx.Pen(wx.Colour(255, 255, 255, 40), 1))
+        # Border (accent blue when selected)
+        if self.selected:
+            gc.SetPen(wx.Pen(ACCENT_SELECT, 3))
+        else:
+            gc.SetPen(wx.Pen(wx.Colour(255, 255, 255, 40), 1))
         gc.StrokePath(path)
 
         event.Skip()
