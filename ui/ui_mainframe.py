@@ -1,37 +1,50 @@
-import wx
 import os
+import wx
+
+from engine.build_engine import BuildEngine, write_log
+from engine.config import LOG_FILE, ensure_workspace_structure, get_system_info
+from engine.installer_extractor import InstallerExtractor
+from engine.utils import resource_path
+from ui.download_installers_panel import DownloadInstallersPanel
 from ui.ui_panels import (
-    WelcomePanel,
+    ConvertISOPanel,
     DrivePanel,
+    ErrorPanel,
     InstallersPanel,
     OverviewPanel,
     ProgressPanel,
     SuccessPanel,
-    ErrorPanel,
     TroubleshootingPanel,
-    ConvertISOPanel,
+    WelcomePanel,
 )
-from ui.download_installers_panel import DownloadInstallersPanel
-from engine.build_engine import (
-    write_log,
-    BuildEngine,
-)
-from engine.utils import resource_path
-from engine.downloader import download_installer
-from engine.installer_extractor import InstallerExtractor
 
 
 class MainFrame(wx.Frame):
     def __init__(self, *args, **kwargs):
-        write_log("=== APP STARTED ====")
+        try:
+            ensure_workspace_structure()
+        except PermissionError as e:
+            wx.MessageBox(str(e), "Permissão Necessária no macOS", wx.OK | wx.ICON_WARNING)
+
+        sys_info = get_system_info()
+        write_log(
+            f"=== APP STARTED === (Arch: {sys_info['arch_label']}, "
+            f"macOS {sys_info['macos_version']} {sys_info['macos_build']}, UID: {os.geteuid()})"
+        )
+
         super(MainFrame, self).__init__(*args, **kwargs)
 
         # Engines
         self.extractor = InstallerExtractor()
         self.engine = BuildEngine()
 
-        self.SetSize((900, 600))
+        self.SetSize((1000, 680))
+        self.SetMinSize((900, 600))
         self.SetTitle("Multi‑macOS Installation Maker")
+
+        # Habilita suporte nativo ao botão verde para entrar em tela cheia (Full Screen) no macOS
+        if hasattr(self, "EnableFullScreenView"):
+            self.EnableFullScreenView(True)
 
         icon_path = resource_path("assets/icon.icns")
         try:
@@ -56,7 +69,7 @@ class MainFrame(wx.Frame):
 
         self.page_convert_iso = ConvertISOPanel(
             parent=self.panel_content,
-            mainframe=self
+            mainframe=self,
         )
 
         self.page_drive = DrivePanel(
@@ -85,14 +98,14 @@ class MainFrame(wx.Frame):
 
         self.page_troubleshooting = TroubleshootingPanel(
             self.panel_content,
-            on_back=self.show_error_panel
+            on_back=self.show_error_panel,
         )
 
         self.page_error = ErrorPanel(
             self.panel_content,
             error_message="",
             on_back=self.ShowOverview,
-            on_troubleshoot=self.show_troubleshooting_panel
+            on_troubleshoot=self.show_troubleshooting_panel,
         )
         self.page_troubleshooting.Hide()
         self.page_error.Hide()
@@ -124,6 +137,7 @@ class MainFrame(wx.Frame):
         self._show_page(self.page_welcome)
 
         self.Layout()
+        self.Centre()
         self.Show()
 
     # ---------------------------------------------------------
@@ -139,34 +153,29 @@ class MainFrame(wx.Frame):
                 self.sizer.Remove(0)
 
     def _show_page(self, page):
-        # Stop background loops on old dynamic panel
         try:
             if hasattr(self, "dynamic_panel") and hasattr(self.dynamic_panel, "stop_event"):
                 self.dynamic_panel.stop_event.set()
-        except:
+        except Exception:
             pass
 
-        # Stop spinner on old dynamic panel if present
         try:
             if hasattr(self, "dynamic_panel") and hasattr(self.dynamic_panel, "spinner"):
                 self.dynamic_panel.spinner.Stop()
-        except:
+        except Exception:
             pass
 
-        # Hide static pages
         for p in self.pages.values():
             p.Hide()
 
-        # Destroy dynamic panel
         if self.dynamic_panel and self.dynamic_panel in self.panel_content.GetChildren():
             try:
                 self.dynamic_panel.Hide()
                 self.dynamic_panel.Destroy()
-            except:
+            except Exception:
                 pass
         self.dynamic_panel = None
 
-        # Show requested page
         self._clear_sizer()
         if page.GetParent() is not self.panel_content:
             page.Reparent(self.panel_content)
@@ -176,29 +185,25 @@ class MainFrame(wx.Frame):
         self.panel_content.Layout()
 
     def _switch_to_dynamic(self, panel):
-        # Stop background loops on old dynamic panel
         try:
             if hasattr(self, "dynamic_panel") and hasattr(self.dynamic_panel, "stop_event"):
                 self.dynamic_panel.stop_event.set()
-        except:
+        except Exception:
             pass
 
-        # Hide static pages
         for p in self.pages.values():
             p.Hide()
 
         self.panel_content.Freeze()
 
-        # Destroy old dynamic panel
         if self.dynamic_panel and self.dynamic_panel is not panel:
             if self.dynamic_panel in self.panel_content.GetChildren():
                 try:
                     if hasattr(self.dynamic_panel, "spinner"):
                         self.dynamic_panel.spinner.Stop()
-
                     self.dynamic_panel.Hide()
                     self.dynamic_panel.Destroy()
-                except:
+                except Exception:
                     pass
 
         self.dynamic_panel = panel
@@ -216,8 +221,13 @@ class MainFrame(wx.Frame):
     def show_page(self, name):
         page = self.pages.get(name)
         if not page:
-            print(f"Unknown page: {name}")
+            write_log(f"Unknown page requested: {name}", level="WARNING")
             return
+        if name == "convert_iso":
+            self.page_convert_iso.refresh_installers()
+        elif name == "download":
+            self.page_download._update_system_info_bar()
+            self.page_download._refresh_local_statuses()
         self._show_page(page)
 
     # ---------------------------------------------------------
@@ -290,22 +300,20 @@ class MainFrame(wx.Frame):
             if isinstance(self.selected_drive, dict)
             else "USB Drive"
         )
-
         panel = SuccessPanel(
             parent=self.panel_content,
             installers=self.last_installers,
             drive_name=drive_name,
             on_finish=self.ShowWelcome,
         )
-
         self._switch_to_dynamic(panel)
 
     def ShowError(self, message="An unknown error occurred."):
         panel = ErrorPanel(
             parent=self.panel_content,
-            error_message=message,
+            error_message=f"{message}\n\nLog salvo em: {LOG_FILE}",
             on_back=self.ShowOverview,
-            on_troubleshoot=self.show_troubleshooting_panel
+            on_troubleshoot=self.show_troubleshooting_panel,
         )
         self._switch_to_dynamic(panel)
 
@@ -313,60 +321,8 @@ class MainFrame(wx.Frame):
         self.ShowOverview()
 
     # ---------------------------------------------------------
-    # DOWNLOAD + EXTRACTION PIPELINE  (NEW PIPELINE)
-    # ---------------------------------------------------------
-    def start_download(self, entry, panel):
-        """
-        Called by DownloadInstallersPanel when user clicks Download.
-        New pipeline: direct curl download via download_installer().
-        """
-        url = entry["url"]
-        name = entry["name"]
-
-        dest_dir = os.path.expanduser("~/Downloads/macOSInstallers")
-        os.makedirs(dest_dir, exist_ok=True)
-
-        dest = os.path.join(dest_dir, f"{name}.pkg")
-
-        print(f"[Download] Starting: {name}")
-        print(f"[Download] URL: {url}")
-        print(f"[Download] Saving to: {dest}")
-
-        try:
-            # Direct download using curl
-            download_installer(url, dest)
-
-            # Update UI to 100%
-            panel.update_progress(entry, 100)
-
-            # Begin extraction
-            self._extract_after_download(entry, dest, panel)
-
-        except Exception as e:
-            panel.download_error(entry, f"Download failed: {e}")
-
-    def _extract_after_download(self, entry, pkg_path, panel):
-        """
-        Extracts the InstallAssistant.pkg after download completes.
-        """
-        try:
-            row = panel.rows.get(entry["version"])
-            if row:
-                row["status"].SetLabel("Extracting...")
-
-            app_path = self.extractor.extract(pkg_path, output_dir="/Applications")
-
-            panel.download_complete(entry, app_path)
-
-            # Refresh installer list after extraction
-            self._refresh_installers()
-
-        except Exception as e:
-            panel.download_error(entry, f"Extraction failed: {e}")
-
-
-    # ---------------------------------------------------------
     # Misc
     # ---------------------------------------------------------
     def _refresh_installers(self):
         self.page_installers.RefreshInstallers()
+        self.page_convert_iso.refresh_installers()

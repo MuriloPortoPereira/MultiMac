@@ -20,20 +20,20 @@ class InstallerSpec:
 
 
 # ---------------------------------------------------------
-# Modern-only installer detection
+# Local installer detection (Desktop MultiMac + /Applications)
 # ---------------------------------------------------------
 
-def detect_installers():
+def detect_installers(extra_paths=None):
     """
-    Detect macOS installers and normalize names for tile matching.
+    Detect macOS installers in ~/Desktop/MultiMac/Instaladores (and configured folder)
+    as well as /Applications, normalizing names for UI tiles.
     """
-    installers = scan_all_installers()
+    installers = scan_all_installers(extra_paths=extra_paths)
     results = []
 
     for inst in installers:
         raw = inst.name.lower()
 
-        # Normalize names to match UI tiles
         if "sierra" in raw and "high" not in raw:
             name = "Sierra"
         elif "high sierra" in raw:
@@ -53,36 +53,37 @@ def detect_installers():
         elif "sequoia" in raw:
             name = "Sequoia"
         elif "tahoe" in raw:
-            name= "Tahoe"
+            name = "Tahoe"
+        elif "golden gate" in raw or "macos 27" in raw:
+            name = "Golden Gate"
         else:
-            continue  # skip unsupported installers
+            continue
 
         spec = InstallerSpec(
             name,
             inst.version,
             inst.path,
             inst.size_bytes,
-            f"{inst.size_gb} GB"
+            f"{inst.size_gb} GB",
         )
-
         results.append(spec)
 
     return results
 
 
 # ---------------------------------------------------------
-# Validation helpers (unchanged)
+# Validation helpers
 # ---------------------------------------------------------
 
 def validate_installer_structure(installer):
-    """
-    Kraig’s rule: If it's named Install macOS *.app, it's valid.
-    No internal structure validation.
-    """
     name = os.path.basename(installer["path"])
-    if not name.startswith("Install macOS ") or not name.endswith(".app"):
+    if not (name.startswith("Install macOS ") or name.startswith("Install OS X ")) or not name.endswith(".app"):
         return f"{installer['name']} has an invalid name"
+    cim = os.path.join(installer["path"], "Contents", "Resources", "createinstallmedia")
+    if not os.path.isfile(cim):
+        return f"{installer['name']} não contém Contents/Resources/createinstallmedia"
     return None
+
 
 def validate_drive_capacity(installer, drive):
     installer_size = installer["size_bytes"]
@@ -117,11 +118,14 @@ def validate_installers(selected_installers, selected_drive):
         "Monterey",
         "Ventura",
         "Sonoma",
+        "Sequoia",
+        "Tahoe",
+        "Golden Gate",
     }
 
     for inst in selected_installers:
-        name = inst.get("name", "")
-        path = inst.get("path")
+        name = inst.get("name", "") if isinstance(inst, dict) else getattr(inst, "name", "")
+        path = inst.get("path") if isinstance(inst, dict) else getattr(inst, "path", None)
 
         if not path:
             errors.append(f"{name}: Installer path is missing.")

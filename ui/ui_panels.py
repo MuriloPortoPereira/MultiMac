@@ -1,6 +1,7 @@
 import wx
 import threading
 import time
+import subprocess
 import wx.adv
 import os
 from ui.ui_widgets import (
@@ -12,7 +13,7 @@ from ui.ui_widgets import (
     ExpandableItem,
 )
 
-from theme import apply_dark
+from theme import apply_dark, DARK_SUBTEXT
 import wx.lib.newevent
 
 InstallerSelectedEvent, EVT_INSTALLER_SELECTED = wx.lib.newevent.NewEvent()
@@ -21,6 +22,7 @@ from logic_installer import InstallerSpec
 from logic_installer import detect_installers
 from logic_drive import detect_drives
 from engine.build_engine import BuildEngine
+from engine.config import get_download_dir, get_iso_output_dir
 from engine.utils import resource_path
 from ui.ui_widgets import GradientButton
 
@@ -35,6 +37,7 @@ VERSION_COLORS = {
     "Sonoma": wx.Colour(0, 150, 100),
     "Sequoia": wx.Colour(0, 110, 160),
     "Tahoe": wx.Colour(52, 120, 180),
+    "Golden Gate": wx.Colour(210, 120, 40),
 }
 # =========================================================
 # Welcome Panel
@@ -63,13 +66,14 @@ class WelcomePanel(wx.Panel):
             print(f"[ui_panels] MISSING FILE: {full_path}")
             img = None
 
-        target_width = 500
-        scale = target_width / img.GetWidth()
-        img = img.Scale(int(img.GetWidth() * scale), int(img.GetHeight() * scale))
-        bmp = wx.Bitmap(img)
+        if img and img.IsOk():
+            target_width = 500
+            scale = target_width / img.GetWidth()
+            img = img.Scale(int(img.GetWidth() * scale), int(img.GetHeight() * scale))
+            bmp = wx.Bitmap(img)
 
-        self.logo = wx.StaticBitmap(self, -1, bmp)
-        main_sizer.Add(self.logo, 0, wx.ALIGN_CENTER_HORIZONTAL)
+            self.logo = wx.StaticBitmap(self, -1, bmp)
+            main_sizer.Add(self.logo, 0, wx.ALIGN_CENTER_HORIZONTAL)
 
         title = wx.StaticText(self, -1, "Multi‑macOS Installation Maker")
         title.SetFont(wx.Font(20, wx.FONTFAMILY_SWISS, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_BOLD))
@@ -161,9 +165,16 @@ class InstallersPanel(wx.Panel):
 
         main_sizer = wx.BoxSizer(wx.VERTICAL)
 
-        title = wx.StaticText(self, label="Select macOS Installers")
+        title = wx.StaticText(self, label="Select macOS Installers (Multi-seleção habilitada)")
         title.SetFont(wx.Font(14, wx.FONTFAMILY_DEFAULT, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_BOLD))
         main_sizer.Add(title, 0, wx.LEFT | wx.TOP | wx.RIGHT, 20)
+
+        self.lbl_scan_hint = wx.StaticText(
+            self,
+            label=f"Buscando instaladores em: {get_download_dir()} e /Applications",
+        )
+        self.lbl_scan_hint.SetForegroundColour(DARK_SUBTEXT)
+        main_sizer.Add(self.lbl_scan_hint, 0, wx.LEFT | wx.RIGHT | wx.TOP, 6)
 
         # Fixed tile list (oldest → newest)
         versions = [
@@ -177,33 +188,43 @@ class InstallersPanel(wx.Panel):
             "Sonoma",
             "Sequoia",
             "Tahoe",
+            "Golden Gate",
         ]
 
+        self.scroller = wx.ScrolledWindow(self, style=wx.VSCROLL)
+        self.scroller.SetScrollRate(5, 10)
         self.tiles = {}
-        grid = wx.GridSizer(rows=0, cols=3, hgap=10, vgap=10)
+        grid = wx.GridSizer(rows=0, cols=4, hgap=10, vgap=10)
 
         for version in versions:
-            tile = VersionTile(self, version)
+            tile = VersionTile(self.scroller, version)
             self.tiles[version] = tile
             grid.Add(tile, 0, wx.EXPAND)
 
-        main_sizer.Add(grid, 1, wx.EXPAND | wx.ALL, 10)
+        self.scroller.SetSizer(grid)
+        main_sizer.Add(self.scroller, 1, wx.EXPAND | wx.ALL, 10)
 
         nav = wx.BoxSizer(wx.HORIZONTAL)
         self.btn_back = GradientButton(self, label="Back")
+        self.btn_refresh = GradientButton(self, label="Refresh")
         self.btn_next = GradientButton(self, label="Next")
         self.Bind(EVT_INSTALLER_SELECTED, self._on_installer_selected)
 
         nav.Add(self.btn_back, 0, wx.ALL, 10)
+        nav.Add(self.btn_refresh, 0, wx.ALL, 10)
         nav.Add(self.btn_next, 0, wx.ALL, 10)
         main_sizer.Add(nav, 0, wx.ALIGN_LEFT)
 
         self.SetSizer(main_sizer)
 
         self.btn_back.Bind(wx.EVT_BUTTON, self._on_back)
+        self.btn_refresh.Bind(wx.EVT_BUTTON, lambda evt: self.RefreshInstallers())
         self.btn_next.Bind(wx.EVT_BUTTON, self._on_next)
 
     def RefreshInstallers(self):
+        self.lbl_scan_hint.SetLabel(
+            f"Buscando instaladores em: {get_download_dir()} e /Applications"
+        )
         installers = detect_installers()
 
         for tile in self.tiles.values():
@@ -220,6 +241,7 @@ class InstallersPanel(wx.Panel):
                     break
 
         self.Layout()
+        self.scroller.FitInside()
 
     def _on_back(self, event):
         if self.on_back:
@@ -250,8 +272,7 @@ class InstallersPanel(wx.Panel):
         self.on_next(selected_installers)
 
     def _on_installer_selected(self, event):
-        for tile in self.tiles.values():
-            tile.selected = (tile.installer_path == event.path)
+        # Preserve multi-selection so multiple macOS installers can be placed on one multiboot USB
         self.Layout()
 # =========================================================
 # Overview Panel
@@ -345,26 +366,49 @@ class OverviewPanel(wx.Panel):
 
         segments = []
         total_size = 0
+        drive_size = (self.selected_drive or {}).get("size", 0) or 0
+        total_part_bytes = 0
+
+        from engine.build_engine import BuildEngine
+        _sizing_engine = BuildEngine()
 
         for inst in self.selected_installers:
             name = inst.name
             size = inst.size_bytes or 0
             size_gb = round(size / (1024**3), 1)
+            part_gb = _sizing_engine._partition_size_for(inst)
+            part_bytes = part_gb * 1_000_000_000
             total_size += size
+            total_part_bytes += part_bytes
 
             row = wx.BoxSizer(wx.HORIZONTAL)
             icon = self._load_icon_path(inst.icon)
             if icon:
                 row.Add(wx.StaticBitmap(self, -1, icon), 0, wx.RIGHT, 6)
 
-            row.Add(wx.StaticText(self, label=f"{name} — {size_gb} GB"), 0)
+            row.Add(wx.StaticText(self, label=f"{name} — {size_gb} GB (partição {part_gb} GB)"), 0)
             self.summary_sizer.Add(row, 0, wx.BOTTOM, 4)
 
             color = VERSION_COLORS.get(name, wx.Colour(70, 130, 180))
-            segments.append({"label": name, "size": size, "color": color})
+            segments.append({"label": name, "size": part_bytes, "color": color})
 
         total_gb = round(total_size / (1024**3), 1)
-        self.summary_sizer.Add(wx.StaticText(self, label=f"Total Size: {total_gb} GB"), 0, wx.TOP, 6)
+        total_part_gb = round(total_part_bytes / 1_000_000_000, 1)
+        if drive_size > 0:
+            drive_dec_gb = round(drive_size / 1_000_000_000, 1)
+            free_bytes = max(0, drive_size - total_part_bytes - 300_000_000)
+            free_gb = round(free_bytes / 1_000_000_000, 1)
+            if free_bytes > 500_000_000:
+                segments.append({"label": f"Livre ({free_gb} GB)", "size": free_bytes, "color": wx.Colour(58, 58, 62)})
+            status_lbl = (
+                f"Dados: {total_gb} GB  |  Partições: {total_part_gb} GB de {drive_dec_gb} GB  "
+                f"({free_gb} GB livres)"
+                if total_part_bytes + 300_000_000 <= drive_size
+                else f"Dados: {total_gb} GB  |  Partições: {total_part_gb} GB (excede {drive_dec_gb} GB!)"
+            )
+            self.summary_sizer.Add(wx.StaticText(self, label=status_lbl), 0, wx.TOP, 6)
+        else:
+            self.summary_sizer.Add(wx.StaticText(self, label=f"Total Size: {total_gb} GB"), 0, wx.TOP, 6)
 
         self.preview.SetSegments(segments)
         self.Layout()
@@ -697,6 +741,7 @@ class ConvertISOPanel(wx.Panel):
 
         self.installers = []
         self.build_ui()
+        apply_dark(self)
         self.refresh_installers()
 
     def build_ui(self):
@@ -710,13 +755,27 @@ class ConvertISOPanel(wx.Panel):
         self.dropdown = wx.ComboBox(self, style=wx.CB_READONLY)
         vbox.Add(self.dropdown, 0, wx.EXPAND | wx.ALL, 10)
 
-        vbox.Add(wx.StaticText(self, label="Output Folder:"), 0, wx.LEFT, 10)
-        self.output_picker = wx.DirPickerCtrl(self, message="Choose output folder")
+        vbox.Add(wx.StaticText(self, label="Output Folder (padrão: ~/Desktop/MultiMac/Instaladores/ISO):"), 0, wx.LEFT, 10)
+        self.output_picker = wx.DirPickerCtrl(
+            self,
+            path=str(get_iso_output_dir()),
+            message="Choose output folder",
+        )
         vbox.Add(self.output_picker, 0, wx.EXPAND | wx.ALL, 10)
 
+        btn_row = wx.BoxSizer(wx.HORIZONTAL)
         self.convert_btn = wx.Button(self, label="Convert to ISO")
         self.convert_btn.Bind(wx.EVT_BUTTON, self.on_convert)
-        vbox.Add(self.convert_btn, 0, wx.ALL, 10)
+        btn_row.Add(self.convert_btn, 0, wx.ALL, 10)
+
+        self.refresh_btn = wx.Button(self, label="Refresh")
+        self.refresh_btn.Bind(wx.EVT_BUTTON, lambda evt: self.refresh_installers())
+        btn_row.Add(self.refresh_btn, 0, wx.ALL, 10)
+
+        self.back_btn = wx.Button(self, label="Back")
+        self.back_btn.Bind(wx.EVT_BUTTON, lambda evt: self.mainframe.ShowWelcome())
+        btn_row.Add(self.back_btn, 0, wx.ALL, 10)
+        vbox.Add(btn_row, 0, wx.ALIGN_LEFT)
 
         # --- REAL PROGRESS BAR ---
         self.progress = wx.Gauge(self, range=100, style=wx.GA_HORIZONTAL)
@@ -731,8 +790,14 @@ class ConvertISOPanel(wx.Panel):
 
     def refresh_installers(self):
         self.installers = self.engine.get_installers()
-        names = [i.name for i in self.installers]
+        names = [f"{i.name} ({i.size_gb} GB)" for i in self.installers]
         self.dropdown.Set(names)
+        if names:
+            self.dropdown.SetSelection(0)
+        try:
+            self.output_picker.SetPath(str(get_iso_output_dir()))
+        except Exception:
+            pass
 
     def log(self, msg):
         self.log_box.AppendText(msg + "\n")
@@ -765,7 +830,7 @@ class ConvertISOPanel(wx.Panel):
     def open_output_folder(self):
         folder = self.output_picker.GetPath()
         if folder and os.path.isdir(folder):
-            subprocess.Popen(["open", folder])
+            subprocess.Popen(["/usr/bin/open", folder])
 
         self.convert_btn.Enable()
 
